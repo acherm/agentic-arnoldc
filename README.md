@@ -57,6 +57,11 @@ ArnoldC is an imperative programming language that compiles to JVM bytecode. Its
 ├── generate_mnm_interpreter.py                      # MnM→ArnoldC compiler (alternative approach)
 ├── generate_mnm_bf.py                               # BF→MnM→ArnoldC triple-chain generator
 ├── test_mnm.py                                      # Test suite for compiler approach (35 tests)
+├── build_mnm_bf_generic.py / mnm_bf_generic.mnm     # Path 6: fixed MnM BF interpreter (generator / artifact)
+├── build_mnm_bf_src.py / mnm_bf_src.mnm             # Path 7: fixed MnM BF interpreter reading BF source
+├── build_mnm_vm_src.py                              # Path 7: ArnoldC MnM interpreter reading MnM source
+├── pure_chain.py                                    # Build and run Path 6 / Path 7
+├── test_pure_chain.py                               # Regression test for Path 6 / Path 7 (45 programs)
 ├── mnm_examples/                                    # MnM Lang example programs
 │   ├── hello_world.mnm / .mnm.json
 │   ├── factorial.mnm / .mnm.json
@@ -422,17 +427,56 @@ This is the **third path** to "ArnoldC runs Brainfuck," and honestly the least i
 | **3. `bf_vm.arnoldc`** | Direct stdin BF interpreter | 7,316 | Any BF from stdin, Sierpinski in 0.2s, chessboard in 4s |
 | **4. True triple chain** | ArnoldC → MnM → BF (stdin, no `,`) | 410,319 | Pure ArnoldC, any MnM, any BF — three generic interpreters |
 | **5. Triple chain + BF input** | ArnoldC → MnM → BF (`,` compiled per BF) | 51,337 | BF input works, but BF program baked at build time |
-| **6. Pure triple chain** | ArnoldC → MnM → BF (all generic, all from stdin) | 290,571 | **The holy grail**: any BF + any input, three fixed interpreters |
+| **6. Pure triple chain** | ArnoldC → MnM → BF (all generic, all from stdin) | 210,571 | Any BF + any input (within capacity), two fixed interpreters; MnM is assembled by Python beforehand |
+| **7. Source-fed pure chain** | ArnoldC → MnM → BF (both levels receive source text) | 228,439 | **The holy grail**: ArnoldC lexes the MnM source and resolves labels itself; MnM reads raw BF characters |
 
-**Path 6** is the purest form: one fixed ArnoldC program (290,571 lines) interprets one fixed MnM BF interpreter (4,654 instructions) which reads **any** Brainfuck program **and** its input from stdin at runtime. Three generic interpreters, no Python, all 8 BF instructions including `,`.
+**Path 6** is a pure chain: one fixed ArnoldC program (210,571 lines with the current generator; this README previously said 290,571) interprets one fixed MnM BF interpreter (4,654 instructions) which reads **any** Brainfuck program **and** its input from stdin at runtime. Three languages, two fixed interpreters, no Python while the tower runs, all 8 BF instructions including `,`.
 
 ```bash
-# Hello World through three generic interpreters, no Python:
-cat path6_base.txt bf_opcodes.txt | java mnm_vm_path6
-# Output: 72 101 108 108 111 32 87 111 114 108 100 = "Hello World"
+python3 pure_chain.py build 6                      # generate + compile once -> build_pure/path6/
+echo '+++[>++<-]>.' > mult.b
+python3 pure_chain.py stdin 6 mult.b | java -cp build_pure/path6 mnm_vm_path6
+# Output: 6
+python3 pure_chain.py run 6 hello.b                # same, decoded to characters: Hello World! (~19s)
 ```
 
-**38/38 test programs pass** through Path 6, including Hello World (111 BF instructions, 5 tape cells — just under the 120/20 limits).
+**38/38 test programs pass** through Path 6 (`python3 test_pure_chain.py --path 6`), including Hello World (106 BF instructions — under the 120/20 limits).
+
+Two qualifications, both removed by Path 7 below:
+
+- Before the JVM starts, Python **assembles** the MnM interpreter: `mnm_to_stdin.py` parses the colour runs, resolves labels to instruction indices and numbers the opcodes; BF characters are mapped to opcodes 1..8. The ArnoldC program therefore executes a numeric bytecode (`31 57` for `BB BBB`), not MnM source. This happens once, at build time — but the MnM front end lives in the host.
+- The MnM BF interpreter has **no 8-bit cell wraparound**: `+[+]+.` does not terminate, `-.` prints -1.
+
+### Path 7: the source-fed pure chain
+
+Path 7 is the same tower with the host reduced to turning bytes into integers (ArnoldC cannot read anything else):
+
+| | Path 6 | Path 7 |
+|---|---|---|
+| ArnoldC receives | assembled MnM (opcode numbers, resolved jump targets) | the MnM **source text**, one character code per integer |
+| Lexing MnM, decoding colour runs, resolving labels | Python (`mnm_to_stdin.py`) | the ArnoldC program (`build_mnm_vm_src.py`) |
+| MnM receives | BF opcodes 1..8 | BF **source characters**; non-command characters are ignored |
+| BF cells | unbounded integers | 8-bit wraparound |
+| Host-side work | parse + assemble | bytes → integers (`stdin_path7`, 3 lines) |
+| ArnoldC lines | 210,571 | 228,439 |
+| MnM instructions | 4,654 | 4,664 |
+| Hello World | ~19s | ~19s (+0.3s to lex 546 KB of MnM source in ArnoldC) |
+
+```bash
+python3 pure_chain.py build 7
+python3 pure_chain.py stdin 7 mult.b | java -cp build_pure/path7 mnm_vm_path7    # Output: 6
+python3 test_pure_chain.py            # both paths: 38 programs + input, comments, wraparound
+```
+
+`test_pure_chain.py` results: Path 6 — 43 passed, 2 expected failures (the wraparound tests); Path 7 — 45/45.
+
+What Path 7 still does not do:
+
+- **Raw bytes.** ArnoldC reads and prints integers only, so "one integer per character" is the ceiling with ArnoldC on top.
+- **Unpatched compiler.** Both paths need `ArnoldC-patched.jar`.
+- **Detect overflow.** Beyond 120 BF source characters (comments included in Path 7) or 20 tape cells, both paths exit normally with wrong output.
+- **Full MnM.** 30 of 38 opcodes (no strings); all variables pre-exist at 0 instead of being listed in a sidecar.
+- **Validation on real MnM.** Neither `mnm_bf_generic.mnm` nor `mnm_bf_src.mnm` has been run on the reference implementation ([mnmlang](https://github.com/mufeedvh/mnmlang)), whose runtime stops at 50,000 steps by default.
 
 ### Path 4 vs Path 6: the purity tradeoff
 
@@ -842,6 +886,7 @@ All programs were generated by **Claude (Anthropic)**:
 13. **Triple chain with BF input (Path 5):** Added `,` support to the MnM BF interpreter (`generate_mnm_bf.py`): BF `,` emits MnM `READ_INT`, which reads from the MnM input queue, which is pre-loaded from stdin. Runtime input flows through three interpreter levels with no Python. But this broke Path 4's purity: the MnM BF interpreter is now compiled per BF program (comparison chains sized to the specific program), so the BF program is baked at build time. Chessboard attempted but hits the JVM 65K constant pool limit (53K fields needed). Multiply demo works: `./run.sh 6 7 → 42`
 14. **Pure triple chain (Path 6):** Built `build_mnm_bf_generic.py` to generate a FIXED MnM BF interpreter (always the same, 4,654 instructions) that reads any BF program + input from the MnM input queue at runtime. Combined with `mnm_vm` (290K lines), this achieves three fixed generic interpreters: ArnoldC interprets MnM interprets BF, any program, any input, no Python. 38/38 test programs pass including Hello World (111 instructions). Sierpinski doesn't fit (needs 132 tape cells, limit 122)
 15. **ASM upgrade (3.3.1 → 9.7):** Attempted to fix what appeared to be an ASM 3.3.1 bug (`Invalid this class index`). Upgraded to ASM 9.7: added `isInterface` parameter to 6 `visitMethodInsn` calls, added `asm-commons` dependency. Result: proper `ClassTooLargeException` error instead of silent corruption, but **same capacity limit**. The wall is the JVM spec (`constant_pool_count` is `u2` = max 65,535), not the library. Sierpinski remains 10 tape cells short
+16. **Path 6 regression and Path 7 (December 2026 revisit):** Path 6 had a generator but no committed artifact, no runnable command and no test. Added `pure_chain.py` and `test_pure_chain.py`, committed the fixed MnM interpreter, and confirmed the 38/38 claim. The re-analysis showed that Python was still assembling MnM (parsing, label resolution) and that BF cells did not wrap. Path 7 moves the MnM front end into ArnoldC (a character-level lexer and a two-pass label resolver, ~18K extra generated lines) and makes the MnM interpreter read BF source with 8-bit cells
 
 ## Where We Are
 
@@ -856,7 +901,11 @@ The project started with 25 ArnoldC programming challenges and evolved into a de
 | `mnm_vm.arnoldc` | 7,319 | MnM interpreter (any MnM program from stdin) | 16/16 |
 | `generate_mnm_interpreter.py` | — | MnM→ArnoldC compiler | 35/35 |
 | `ArnoldC-patched.jar` | — | ArnoldC compiler with 6 fixes | all 127 tests pass |
-| `test_triplechain.py` | — | BF via true triple chain (ArnoldC→MnM→BF) | 38/38 |
+| `test_triplechain.py` | — | BF via true triple chain, MnM sized per BF program (Path 4) | 38/38 |
+| `pure_chain.py` | — | Build and run Path 6 and Path 7 | — |
+| `test_pure_chain.py` | — | BF via the pure chains (Path 6, Path 7) | 43 + 2 xfail / 45 |
+| `mnm_bf_generic.mnm` | 4,654 | Fixed MnM BF interpreter, Path 6 | via `test_pure_chain.py` |
+| `mnm_bf_src.mnm` | 4,664 | Fixed MnM BF interpreter, Path 7 (reads BF source, 8-bit cells) | via `test_pure_chain.py` |
 | `benchmark_bf.py` | — | All 6 execution paths benchmarked | 14 programs |
 | 25 challenges | ~1,500 | Programming challenges in ArnoldC | 25/25 |
 
@@ -865,11 +914,11 @@ The project started with 25 ArnoldC programming challenges and evolved into a de
 - **Sierpinski triangle** in 0.2s (`bf_vm`) or ~10 min per row (Path 4 triple chain)
 - **Chess position rendering** from any FEN string in ~4s (`bf_vm` + chessboard.b)
 - **rot13** encryption (840 BF instructions, uses `,` for input)
-- **Hello World** through 3 fixed generic interpreters (Path 6) — no Python at runtime
+- **Hello World** through the pure chains (Path 6, Path 7) — no Python while the tower runs
 - **38/38 BF test programs** identical output across all execution paths
-- **38/38 BF test programs** fit in Path 6 (pure triple chain, ≤120 instr, ≤20 tape)
+- **38/38 BF test programs** pass through Path 6 and Path 7 (pure triple chains, ≤120 instr, ≤20 tape)
 
-### The six paths to "ArnoldC runs Brainfuck"
+### The seven paths to "ArnoldC runs Brainfuck"
 
 | Path | Architecture | Any BF? | BF `,`? | Python? | Generic interpreters? |
 |------|-------------|:---:|:---:|:---:|:---:|
@@ -878,9 +927,10 @@ The project started with 25 ArnoldC programming challenges and evolved into a de
 | **3** | Direct BF interpreter (`bf_vm`) | **Yes** | **Yes** | No | 1 (ArnoldC) |
 | **4** | True triple chain | **Yes** | No | No | 3 (but MnM sized per BF) |
 | **5** | Triple chain + BF input | No | **Yes** | No | 2 (BF compiled into MnM) |
-| **6** | **Pure triple chain** | **Yes** | **Yes** | **No** | **3 (all fixed)** |
+| **6** | Pure triple chain | **Yes** | **Yes** | Build (assembles MnM) | 2 fixed (ArnoldC runs assembled MnM) |
+| **7** | **Source-fed pure chain** | **Yes** | **Yes** | **No** (bytes → integers only) | **2 fixed, both reading source text** |
 
-Path 6 is the purest: three fixed interpreters (ArnoldC + MnM + BF), any BF program, any BF input, no Python at runtime. With patches 8-9 (array-backed variables), the constant pool wall is gone — the limit is now purely performance. Path 3 remains the most capable (Sierpinski in 0.2s, chessboard in 4s) but skips the MnM layer.
+Path 7 is the purest: two fixed interpreters for three languages (ArnoldC runs MnM source, MnM runs BF source), any BF program and input within capacity, and a host that only converts bytes to integers. Path 6 is the same tower with the MnM program assembled by Python beforehand. With patches 8-9 (array-backed variables), the constant pool wall is gone — the limit is now purely performance. Path 3 remains the most capable (Sierpinski in 0.2s, chessboard in 4s) but skips the MnM layer.
 
 ### Anatomy of the triple chain
 
